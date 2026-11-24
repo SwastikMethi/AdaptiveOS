@@ -61,6 +61,22 @@ class CpuRuleTest(unittest.TestCase):
         self.assertEqual(decision.action, 'restore_all')
         self.assertTrue(state.disabled)
 
+    def test_custom_thresholds_replace_the_default_miss_rates(self):
+        tasks = [task('low', 'Low', 50)]
+        state = RuleState(valid_seconds=10, overload_windows=1)
+        # 3% is overload by default but sits between thresholds of 5% and 1%.
+        decision, _ = evaluate_rule(CpuWindow(10, 15, .03, 50, True), tasks, state)
+        self.assertEqual(decision.action, 'lower')
+        decision, _ = evaluate_rule(CpuWindow(10, 15, .03, 50, True), tasks, state, high=.05, low=.01)
+        self.assertEqual(decision.reason, 'between thresholds')
+        changed = [task('low', 'Low', 50, current=10, order=1)]
+        calm = RuleState(valid_seconds=10, recovery_windows=2)
+        # 0.8% is not recovery by default but is below a 1% recovery threshold.
+        decision, _ = evaluate_rule(CpuWindow(10, 15, .008, 50, True), changed, calm)
+        self.assertEqual(decision.reason, 'between thresholds')
+        decision, _ = evaluate_rule(CpuWindow(10, 15, .008, 50, True), changed, calm, high=.05, low=.01)
+        self.assertEqual(decision.action, 'restore')
+
 
 if __name__ == '__main__':
     unittest.main()

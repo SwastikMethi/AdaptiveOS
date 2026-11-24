@@ -1,16 +1,32 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "adaptive-os-mvp"
+name = "adaptive-os"
 version = "0.1.0"
-description = "Synthetic Docker CPU-share feasibility experiment"
+description = "Guarded adaptive resource controller: protects one app's responsiveness by re-weighting background work (Linux cgroup v2, or a Docker sandbox)"
+readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Swastik Methi" }]
+keywords = ["cgroup", "systemd", "scheduler", "pressure-stall", "resource-control"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: System :: Systems Administration",
+]
 dependencies = []
 
 [project.optional-dependencies]
 desktop = ["PySide6>=6.8,<7", "certifi>=2026.7.22"]
+
+[project.urls]
+Repository = "https://github.com/SwastikMethi/AdaptiveOS"
 
 [project.scripts]
 adaptive-os = "adaptive_os.cli:main"

@@ -342,3 +342,16 @@ class ControllerTest(unittest.TestCase):
         self.controller.command_sent('r', self.reply())
         self.assertFalse(self.controller.acknowledge('r', 'b', 42, 10, 9))
         self.assertIsNone(self.controller.state.last_change)
+
+    def test_rule_thresholds_are_configurable_for_other_signals(self):
+        from adaptive_os.decision_controller import PolicyController
+        default, tuned = PolicyController(), PolicyController(thresholds=(.05, .01))
+        for controller in (default, tuned):
+            controller.activate('s', 't', ('f', 7), self.tasks, 'rule')
+        actions = {default: [], tuned: []}
+        for end, miss in ((5, .03), (10, .03), (15, .03), (20, .06), (25, .06)):
+            for controller in (default, tuned):
+                actions[controller].append(
+                    controller.observe(CpuWindow(end - 5, end, miss, 50, True), self.tasks, ('f', 7)).action)
+        self.assertEqual(actions[default][:2], ['hold', 'lower'])
+        self.assertEqual(actions[tuned], ['hold', 'hold', 'hold', 'hold', 'lower'])

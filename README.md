@@ -1,6 +1,66 @@
 # Adaptive OS Controller
 
-The optional [Guest Linux backend](docs/guest-linux.md) implements CPU weights,
+A guarded controller that protects one app's responsiveness by taking CPU priority away from
+background work, then gives it back. A five-second rule decides; code enforces every limit:
+an observation period, a cooldown, one change at a time, and restore-everything on bad telemetry.
+
+| Mode | What it controls | Needs | Works from `pip` |
+|---|---|---|---|
+| **Native Linux** (`adaptive-os native`) | real apps in your own login session, no root | Linux, cgroup v2, systemd ≥ 252 | yes |
+| Desktop sandbox (`adaptive-os desktop`) | synthetic workloads in one Docker container | Docker, the `desktop` extra | Manual and Rule modes |
+| Legacy CLI benchmark | synthetic containers (measures only) | Docker | `preflight`, `cleanup`; the rest needs this checkout's workload image |
+| Guest Linux backend | Firefox/Geany in one Ubuntu VM, via a root service | see its guide | checkout only |
+
+Windows is not supported. The Jev/Laya model modes currently need a source checkout.
+
+## Install
+
+```sh
+pipx install adaptive-os              # or: uv tool install adaptive-os
+pipx install 'adaptive-os[desktop]'   # adds the Qt desktop sandbox app
+```
+
+Ubuntu and Debian block `pip install` into the system Python; use `pipx`, `uv tool` or a virtual
+environment. Python 3.11 or newer is required.
+
+## Native Linux quick start
+
+```sh
+adaptive-os native check     # exit 0: this session can be controlled; otherwise it prints the remedy
+systemd-cgls --user          # find unit names: app-<AppID>-….scope, app-<AppID>@….service, *.slice
+adaptive-os native run --protect 'app-*firefox*' --background 'app-*blender*:Low' --shadow
+adaptive-os native run --protect 'app-*firefox*' --background 'app-*blender*:Low'
+```
+
+- `--protect` names exactly one unit. Repeat `--background UNIT[:Low|Normal|High]` for up to seven
+  units that may be lowered. Globs are matched against unit names.
+- Every five seconds it reads the protected unit's CPU stall time (`cpu.pressure`) and the
+  backgrounds' CPU use. After two windows above `--overload-pct` (default 5) with the backgrounds
+  using at least a fifth of the machine, it lowers the least important, busiest background to a
+  quarter of its CPU weight with `systemctl --user set-property --runtime`. It makes at most one
+  change every 30 seconds and gives weights back once the protected app has gone quiet, or on exit.
+- `--shadow` prints the same decisions, one JSON line per window, without changing anything. Run it
+  first: stall time also counts the protected app's own threads and unmanaged load, so confirm the
+  thresholds on your machine. This is a mechanism with safe defaults, not a measured performance claim.
+- Ctrl-C, SIGTERM and closing the terminal restore every changed unit. After a `kill -9`, run
+  `adaptive-os native restore`.
+
+It can reach units of your own systemd user manager that sit beside the protected unit, or beside
+one of its parent slices. A build in a GNOME Terminal tab lives inside
+`app-org.gnome.Terminal.slice`, so name that slice. Jobs started over SSH or on a TTY live in a
+system-owned `session-N.scope` and must be started as their own unit first:
+
+```sh
+systemd-run --user --scope --unit=build -- make -j16
+```
+
+Two things to know. The first change switches the affected slice from per-thread to per-app CPU
+sharing until the weight is given back. On systemd older than 252 the CPU controller is not
+delegated to user sessions; `adaptive-os native check` prints the one-file fix for an administrator.
+
+## Guest Linux backend
+
+The optional [Guest Linux backend](https://github.com/SwastikMethi/AdaptiveOS/blob/main/docs/guest-linux.md) implements CPU weights,
 separate memory protection and headroom controls, shared upload/download shaping,
 Manual/Rule policies, and gated Jev control on UTM/Plasma. Restoration leaves
 applications open. The guest guide records verification results, calibration and
@@ -17,7 +77,7 @@ be installed and running; no browser, ports, or Docker socket inside the sandbox
 
 Choose **CPU**, **Memory**, or **Network** before starting. The new resource modes
 provide real resizable caches and bandwidth-limited loopback traffic, with manual,
-Rule and separately gated model control. See [resource modes and verification](docs/resource-modes.md)
+Rule and separately gated model control. See [resource modes and verification](https://github.com/SwastikMethi/AdaptiveOS/blob/main/docs/resource-modes.md)
 for budgets, controls, calibration, and current provider qualification limits. The CPU
 workflow below remains available.
 
@@ -164,7 +224,7 @@ that the change caused an improvement. Expanding or selecting keeps your place;
 events. Drag the divider above the panel to give its timeline more room.
 
 For a visible CPU demonstration, see the [native AI verification and exact
-configuration](docs/ai-mode-verification.md). It includes the measured Jev
+configuration](https://github.com/SwastikMethi/AdaptiveOS/blob/main/docs/ai-mode-verification.md). It includes the measured Jev
 priority change, CPU tradeoff, restoration, and the current Laya readiness limit.
 
 Models choose hold/lower/restore every five seconds. A separate helper keeps
@@ -194,7 +254,7 @@ historical exports can be recomputed to a new file with:
 ```
 
 Implementation and acceptance evidence are tracked in
-[the integration ledger](docs/jev-laya-integration.md).
+[the integration ledger](https://github.com/SwastikMethi/AdaptiveOS/blob/main/docs/jev-laya-integration.md).
 
 ## Legacy CLI benchmark workflow
 
@@ -273,7 +333,7 @@ to be complete and fresh. Controller CPU time currently measures the Python
 process, including its log-reader threads; Docker daemon/CLI CPU cost and host
 thermal/power effects are not isolated.
 
-See [the specification](Adaptive_OS_Controller_MVP.md) and
-[the implementation plan](docs/superpowers/plans/2026-09-29-adaptive-os-controller-mvp.md).
+See [the specification](https://github.com/SwastikMethi/AdaptiveOS/blob/main/Adaptive_OS_Controller_MVP.md) and
+[the implementation plan](https://github.com/SwastikMethi/AdaptiveOS/blob/main/docs/superpowers/plans/2026-09-29-adaptive-os-controller-mvp.md).
 Current verification results and the calibration gate are recorded in
-[implementation status](docs/implementation-status.md).
+[implementation status](https://github.com/SwastikMethi/AdaptiveOS/blob/main/docs/implementation-status.md).

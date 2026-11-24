@@ -46,7 +46,7 @@ def acknowledge(state, changed_at):
     return replace(state, last_change=changed_at, overload_windows=0, recovery_windows=0)
 
 
-def evaluate_rule(window, tasks, state):
+def evaluate_rule(window, tasks, state, high=.02, low=.005):
     if state.disabled or (state.last_window_end is not None and window.end <= state.last_window_end):
         return CpuDecision('hold', reason='disabled' if state.disabled else 'duplicate or old window'), state
     state = replace(state, last_window_end=window.end)
@@ -58,8 +58,8 @@ def evaluate_rule(window, tasks, state):
         return CpuDecision('hold', reason='invalid decision window'), state
 
     duration = max(0, window.end - window.start)
-    overload = window.miss_rate > .02 and window.background_cpu >= 20
-    recovery = window.miss_rate < .005
+    overload = window.miss_rate > high and window.background_cpu >= 20
+    recovery = window.miss_rate < low
     state = replace(state, valid_seconds=state.valid_seconds + duration, invalid_windows=0,
                     overload_windows=state.overload_windows + 1 if overload else 0,
                     recovery_windows=state.recovery_windows + 1 if recovery else 0)

@@ -50,7 +50,7 @@ def main():
     shutil.copy2(python_license, licenses / 'Python-LICENSE.txt')
     for distribution in importlib.metadata.distributions():
         name = distribution.metadata['Name']
-        if name.lower() in ('adaptive-os-mvp', 'pip', 'setuptools'):
+        if name.lower() in ('adaptive-os', 'adaptive-os-mvp', 'pip', 'setuptools'):
             continue
         target = licenses / name
         target.mkdir(exist_ok=True)

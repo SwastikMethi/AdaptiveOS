@@ -18,13 +18,27 @@ from adaptive_os.workloads import TrialConfig, WORKLOAD_IMAGE, WorkloadProfile, 
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Native desktop playground and legacy CPU-share experiments")
+    parser = argparse.ArgumentParser(
+        description="Native Linux control, desktop playground and legacy CPU-share experiments")
     commands = parser.add_subparsers(dest="command", required=True)
     desktop = commands.add_parser('desktop', help='launch the native single-sandbox desktop app')
     desktop.add_argument('--data-dir', type=Path)
     desktop.add_argument('--backend', choices=('docker', 'guest-linux'), default='docker')
     desktop.add_argument('--jev-env-file', type=Path, metavar='PATH',
                          help='load JEV_API_KEY from a .env file into the masked Providers field')
+    native = commands.add_parser('native', help='re-weight real apps in this Linux login session (no root)')
+    actions = native.add_subparsers(dest='action', required=True)
+    actions.add_parser('check', help='report whether this session can be controlled')
+    actions.add_parser('restore', help='put back anything a killed run left lowered')
+    protect = actions.add_parser('run', help='protect one unit by lowering the CPU weight of others')
+    protect.add_argument('--protect', required=True, metavar='UNIT', help='name or glob of the unit to protect')
+    protect.add_argument('--background', required=True, action='append', metavar='UNIT[:Low|Normal|High]',
+                         help='name or glob of units that may be lowered; repeatable, at most seven units')
+    protect.add_argument('--shadow', action='store_true', help='report decisions without changing any weight')
+    protect.add_argument('--overload-pct', type=float, default=5,
+                         help='CPU stall percentage of the protected unit that counts as overload')
+    protect.add_argument('--recovery-pct', type=float, default=1,
+                         help='CPU stall percentage below which a lowered unit may be restored')
     for command in ("preflight", "calibrate", "run", "report", "cleanup"):
         subparser = commands.add_parser(command, help='legacy multi-container benchmark workflow')
         subparser.add_argument("--runs-dir", type=Path, default=Path("runs"))
@@ -49,7 +63,8 @@ def build_parser() -> argparse.ArgumentParser:
 @contextmanager
 def stopping():
     stop = threading.Event()
-    previous = {sig: signal.signal(sig, lambda *_: stop.set()) for sig in (signal.SIGINT, signal.SIGTERM)}
+    previous = {sig: signal.signal(sig, lambda *_: stop.set())
+                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:
         yield stop
     finally:
@@ -143,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             from adaptive_os.desktop import main as desktop_main
         except ImportError:
-            print('Install desktop support: python -m pip install -e ".[desktop]"', file=sys.stderr)
+            print('Install desktop support: python -m pip install "adaptive-os[desktop]"', file=sys.stderr)
             return 1
         desktop_args = ['--data-dir', str(args.data_dir)] if args.data_dir else []
         if args.backend != 'docker':
@@ -151,6 +166,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.jev_env_file:
             desktop_args += ['--jev-env-file', str(args.jev_env_file)]
         return desktop_main(desktop_args)
+    if args.command == 'native':
+        if sys.platform != 'linux':
+            print('adaptive-os native is Linux only (cgroup v2, systemd >= 252).', file=sys.stderr)
+            return 2
+        from adaptive_os.native_linux import command as native_command
+        try:
+            with stopping() as stop:
+                return native_command(args, stop)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
     runtime = DockerRuntime()
     try:
         if args.command == "preflight":

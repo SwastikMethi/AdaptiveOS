@@ -134,9 +134,10 @@ class DecisionContext:
 
 
 class PolicyController:
-    def __init__(self, helper=None, *, clock=time.monotonic, audit=None, resource='cpu'):
+    def __init__(self, helper=None, *, clock=time.monotonic, audit=None, resource='cpu', thresholds=(.02, .005)):
         actions_for(resource)
         self.resource = resource
+        self.thresholds = thresholds
         self.foreground_task = None
         self.helper, self.clock, self.audit = helper, clock, audit or (lambda **event: None)
         self.state = RuleState()
@@ -335,7 +336,7 @@ class PolicyController:
         self.window = replace(window, valid=valid)
         self.model_request_id = None
         if self.resource == 'cpu':
-            self.reference, self.state = evaluate_rule(self.window, tasks, self.state)
+            self.reference, self.state = evaluate_rule(self.window, tasks, self.state, *self.thresholds)
         else:
             self.reference, self.state = evaluate_resource_rule(self.window, tasks, self.state, self.foreground_task, self.resource)
         self.event('rule_reference', window=asdict(self.window), decision=asdict(self.reference),
