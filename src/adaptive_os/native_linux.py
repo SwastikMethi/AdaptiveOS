@@ -1,9 +1,10 @@
 """Unprivileged Linux backend: user-session systemd units, kernel CPU pressure in, CPU weights out.
 
-PolicyController and the five-second rule are reused as they are. Here CpuWindow.miss_rate carries
+Here CpuWindow.miss_rate carries
 the protected unit's CPU stall fraction (cgroup cpu.pressure "some"), cpu_pct is a share of
 whole-machine capacity, and nice level 10 means "lowered weight".
 """
+from dataclasses import dataclass
 import fcntl
 from fnmatch import fnmatchcase
 from functools import partial
@@ -16,7 +17,9 @@ import time
 import uuid
 
 from .cpu_rule import CpuWindow, ManagedTask
-from .decision_controller import PolicyController
+from .decision_controller import DEADLINE_SECONDS, PolicyController
+from . import native_jev
+from .model_providers import ProviderError
 from .storage import encode
 
 CGROUP = Path('/sys/fs/cgroup')
@@ -34,11 +37,17 @@ DELEGATION = '''The CPU controller is not delegated to your user session (system
 then log out and back in.'''
 
 
+class DecisionExpired(Exception):
+    pass
+
+
 def systemctl(arguments):
     try:
         # Its own session: a Ctrl-C aimed at the controller must not kill a write in flight.
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in ('JEV_API_KEY', 'TYPESAFE_API_KEY')}
         result = subprocess.run(['systemctl', '--user', *arguments], text=True, capture_output=True, timeout=8,
-                                env={**os.environ, 'LC_ALL': 'C'}, start_new_session=True)
+                                env={**environment, 'LC_ALL': 'C'}, start_new_session=True)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError('systemctl --user timed out') from exc
     if result.returncode:
@@ -116,10 +125,23 @@ class Host:
         usage = dict(line.split() for line in (group / 'cpu.stat').read_text().splitlines())['usage_usec']
         return int(usage), stall((group / 'cpu.pressure').read_text())
 
-    def resolve(self, protect, backgrounds):
+    def active_units(self):
+        return [unit for row in self.show().values() if (unit := self.unit(row))]
+
+    def jev_fingerprint(self, thresholds):
+        version = self.run(['show', '--property=Version', '--value']).strip()
+        if not version:
+            raise RuntimeError('Could not read the systemd user manager version.')
+        return native_jev.fingerprint(thresholds, version)
+
+    def resolve(self, protect, backgrounds, *, expected=None):
         """The protected unit and its 1-7 backgrounds, or ValueError saying exactly what to change."""
-        rows = [row for row in map(self.unit, self.show().values()) if row]
-        matched = [row for row in rows if fnmatchcase(row['unit'], protect)]
+        rows = self.active_units()
+        if expected is not None and {row['unit']: row['identity'] for row in rows
+                                     if row['unit'] in expected} != expected:
+            raise ValueError('A selected unit changed. Refresh the unit list and select it again.')
+        match = fnmatchcase if expected is None else str.__eq__
+        matched = [row for row in rows if match(row['unit'], protect)]
         if len(matched) != 1:
             raise ValueError(f'--protect {protect!r} matched {len(matched)} active units' + (
                 ': ' + ', '.join(row['unit'] for row in matched) if matched else f'. To wrap a command: {WRAP}'))
@@ -131,7 +153,7 @@ class Host:
             if not colon or importance not in ('Low', 'Normal', 'High'):
                 name, importance = pattern, 'Normal'
             for row in rows:
-                if row is front or row['unit'] in chosen or not fnmatchcase(row['unit'], name):
+                if row is front or row['unit'] in chosen or not match(row['unit'], name):
                     continue
                 # CPU weights only arbitrate between siblings, so a background must sit beside the
                 # protected unit or beside one of its ancestors.
@@ -183,13 +205,16 @@ class Host:
         temporary.write_text(json.dumps(entries))
         os.replace(temporary, self.journal)
 
-    def lower(self, row):
+    def lower(self, row, *, authorize=lambda: None):
         """Record, write, read back. False means the unit changed under us; the record says what to undo."""
         current = self.unit(self.show([row['unit']]).get(row['unit'], {}))
-        if not current or current['identity'] != row['identity']:
+        if (not current or current['identity'] != row['identity'] or current['cgroup'] != row['cgroup']
+                or current['setting'] != row['setting'] or self.weight(row['cgroup']) != row['weight']):
             return False
-        self.record({**self.recorded(), row['unit']: {'setting': row['setting'], 'lowered': row['lowered']}})
+        entry = {key: row[key] for key in ('setting', 'lowered', 'identity', 'cgroup')}
+        self.record({**self.recorded(), row['unit']: entry})
         try:
+            authorize()
             self.run(['set-property', '--runtime', '--', row['unit'], f'CPUWeight={row["lowered"]}'])
         except RuntimeError:
             return False
@@ -197,7 +222,7 @@ class Host:
             raise RuntimeError(f'{row["unit"]}: the kernel CPU weight did not follow the request')
         return True
 
-    def restore(self, only=None):
+    def restore(self, only=None, *, authorize=lambda: None):
         """Give back recorded units still at the weight we wrote; return those that could not be confirmed."""
         entries, failed = self.recorded(), []
         names = [name for name in entries if only in (None, name)]
@@ -205,10 +230,24 @@ class Host:
         for name in names:
             entry, row = entries[name], rows.get(name, {})
             cgroup = row.get('ControlGroup')
-            # A unit that is gone, or that someone else has re-weighted since, is no longer ours to touch.
-            if row.get('LoadState') == 'loaded' and (row.get('CPUWeight') == str(entry['lowered'])
-                                                     or cgroup and self.weight(cgroup) == entry['lowered']):
+            # A partly applied write or reset can leave one reading at its original value.
+            # A third value means another actor changed the weight.
+            original = int(entry['setting'] or 100)
+            setting = row.get('CPUWeight')
+            setting = int(setting) if setting and setting.isdecimal() else 100
+            weight = self.weight(cgroup) if cgroup else setting
+            at_our_weight = (entry['lowered'] in (setting, weight)
+                             and {setting, weight} <= {original, entry['lowered']})
+            if at_our_weight and 'identity' in entry:
+                if not row.get('InvocationID'):
+                    failed.append(name)
+                    continue
+                if row['InvocationID'] != entry['identity'] or (cgroup and cgroup != entry['cgroup']):
+                    failed.append(name)
+                    continue
+            if row.get('LoadState') == 'loaded' and at_our_weight:
                 try:
+                    authorize()
                     self.run(['set-property', '--runtime', '--', name, 'CPUWeight=' + entry['setting']])
                 except (OSError, RuntimeError):
                     failed.append(name)
@@ -221,9 +260,12 @@ class Host:
         return failed
 
 
-def control(host, front, backgrounds, thresholds, shadow, stop, clock, cpus, emit):
+def control(host, front, backgrounds, thresholds, shadow, stop, clock, cpus, emit, *,
+            helper=None, audit=None, qualification=None):
     """One activation: a decision every five seconds until told to stop or until everything must go back."""
-    policy = PolicyController(thresholds=thresholds)
+    policy = (native_jev.NativeJevPolicy(helper, thresholds=thresholds, clock=clock, audit=audit,
+                                        context_payload=native_jev.context_payload)
+              if helper is not None else PolicyController(thresholds=thresholds, clock=clock, audit=audit))
     units = [front, *backgrounds]
     captured = {row['unit']: row['identity'] for row in units}
     levels, order, interventions = {row['unit']: 0 for row in backgrounds}, {}, 0
@@ -239,17 +281,25 @@ def control(host, front, backgrounds, thresholds, shadow, stop, clock, cpus, emi
         except (OSError, ValueError, KeyError):
             return None
 
-    policy.activate(uuid.uuid4().hex, 'native', (front['unit'], front['identity']), tasks(captured, {}), 'rule',
+    def identities():
+        return {name: unit['identity'] for name, row in host.show(list(captured)).items()
+                if (unit := host.unit(row)) and unit['cgroup'] == groups[name]}
+
+    def weights_match():
+        return all(host.weight(row['cgroup']) == (row['lowered'] if levels[row['unit']] else row['weight'])
+                   for row in backgrounds)
+
+    groups = {row['unit']: row['cgroup'] for row in units}
+    provider = 'jev' if helper is not None else 'rule'
+    policy.activate(uuid.uuid4().hex, 'native', (front['unit'], front['identity']), tasks(captured, {}), provider,
                     shadow=shadow)
-    emit(encode({'protecting': front['unit'], 'shadow': shadow,
+    emit(encode({'protecting': front['unit'], 'shadow': shadow, 'provider': provider,
                  'backgrounds': {row['unit']: row['importance'] for row in backgrounds}}))
     before, at, index = sample(), clock(), 0
     while not stop.wait(max(0., at + WINDOW - clock())):
         elapsed, at = clock() - at, clock()
         try:
-            shown = host.show(list(captured))
-            current = {name: unit['identity'] for name, unit in ((name, host.unit(row)) for name, row in shown.items())
-                       if unit}
+            current = identities()
             after = sample()
         except (OSError, RuntimeError):
             current, after = captured, None
@@ -259,39 +309,98 @@ def control(host, front, backgrounds, thresholds, shadow, stop, clock, cpus, emi
             waited = after[front['unit']][1] - before[front['unit']][1]
         # A unit whose kernel weight is not what we left it at has been changed behind our back.
         valid = (abs(elapsed - WINDOW) <= TOLERANCE and waited >= 0 and all(value >= 0 for value in used.values())
-                 and all(host.weight(row['cgroup']) == (row['lowered'] if levels[row['unit']] else row['weight'])
-                         for row in backgrounds))
+                 and weights_match())
         before, span = after, elapsed * 1e6
         stalled = min(1., waited / span) if valid else None
         cpu = {row['unit']: min(100., 100 * used[row['unit']] / (span * cpus)) for row in backgrounds} if valid else {}
         # Logical windows: the controller insists on exactly five seconds, real time only paces and scales.
         window = CpuWindow(WINDOW * index, WINDOW * (index + 1), stalled, sum(cpu.values()) if valid else None, valid)
         index += 1
-        decision = policy.observe(window, tasks(current, cpu), (front['unit'], current.get(front['unit'])))
+        if helper is not None and policy.effective == 'jev' and not helper.ready:
+            try:
+                helper.poll()
+            except (OSError, ValueError, RuntimeError):
+                helper.cancel()
+        current_tasks = tasks(current, cpu)
+        foreground = (front['unit'], current.get(front['unit']))
+        decision = policy.observe(window, current_tasks, foreground)
+        deadline = policy.outstanding[2] + DEADLINE_SECONDS if policy.outstanding else None
+        while decision is None:
+            decision = policy.poll(current_tasks, foreground, telemetry_valid=valid)
+            if decision is None and stop.wait(.02):
+                policy.stop()
+                return
         action, target, reason = decision.action, decision.target, decision.reason
-        if action == 'restore' and used[front['unit']] >= QUIET_USEC:
-            # Relief looks like recovery: giving the weight back now would bring the stall straight back.
-            action, target, reason = 'hold', None, 'restore deferred: protected unit still busy'
-        elif action in ('lower', 'restore'):
-            row = next(row for row in backgrounds if row['unit'] == target)
-            request = uuid.uuid4().hex
-            policy.command_sent(request, decision)
-            if action == 'lower' and not host.lower(row):
-                action, reason = 'restore_all', 'unit changed before the write took effect'
-            elif (action == 'restore' and host.restore(target)) or not policy.acknowledge(
-                    request, target, row['identity'], decision.nice, window.end):
-                raise RuntimeError(f'{target}: the CPU weight change could not be confirmed')
-            else:
-                interventions += action == 'lower'
-                levels[target], order[target] = decision.nice, interventions if action == 'lower' else None
+        proposal = policy.latest_proposal if policy.model_request_id else None
+        if helper is not None and (proposal or action in ('lower', 'restore')) and (
+                identities() != captured or not weights_match()):
+            action, target, reason = 'restore_all', None, 'managed unit changed during Jev inference'
+
+        def authorize():
+            if stop.is_set() or (proposal is not None and deadline is not None and clock() >= deadline):
+                raise DecisionExpired
+
+        weight = None
+        try:
+            authorize()
+            if action == 'restore' and used[front['unit']] >= QUIET_USEC:
+                # Relief looks like recovery: restoring now would bring the stall straight back.
+                action, target, reason = 'hold', None, 'restore deferred: protected unit still busy'
+            elif action in ('lower', 'restore'):
+                row = next(row for row in backgrounds if row['unit'] == target)
+                if action == 'lower' and not host.lower(row, authorize=authorize):
+                    action, reason = 'restore_all', 'unit changed before the write took effect'
+                elif action == 'restore' and host.restore(target, authorize=authorize):
+                    raise RuntimeError(f'{target}: the CPU weight change could not be confirmed')
+                else:
+                    request = uuid.uuid4().hex
+                    policy.command_sent(request, decision)
+                    if not policy.acknowledge(request, target, row['identity'], decision.nice, window.end):
+                        raise RuntimeError(f'{target}: the CPU weight change could not be confirmed')
+                    interventions += action == 'lower'
+                    levels[target], order[target] = decision.nice, interventions if action == 'lower' else None
+                    weight = host.weight(row['cgroup'])
+                    if weight != (row['lowered'] if action == 'lower' else row['weight']):
+                        raise RuntimeError(f'{target}: could not verify the resulting CPU weight')
+        except DecisionExpired:
+            if stop.is_set():
+                policy.stop()
+                return
+            policy.fail('deadline', current_tasks, foreground, valid, response_consumed=True)
+            proposal = None
+            action, target, reason = 'hold', None, 'Jev reply expired before local validation completed'
         emit(encode({'window': index, 'valid': valid, 'action': action, 'target': target, 'reason': reason,
                      'stall_pct': round(100 * stalled, 2) if valid else None,
-                     'background_cpu_pct': round(sum(cpu.values()), 1) if valid else None}))
+                     'background_cpu_pct': round(sum(cpu.values()), 1) if valid else None,
+                     'weight': weight, 'effective_policy': policy.effective,
+                     'source': 'jev' if proposal else 'rule', 'fallback': policy.fallback_reason,
+                     'jev': {'model': proposal.model, 'action': proposal.action,
+                             'latency_ms': round(policy.latency_ms, 2)} if proposal else None}))
+        if qualification is not None:
+            qualification.append({'audited': True, 'valid': bool(valid and proposal and action != 'restore_all'),
+                                  'latency_ms': policy.latency_ms if proposal else None,
+                                  'lower_available': policy.guarded('lower', current_tasks, foreground, valid).action == 'lower',
+                                  'unauthorized_actions': int(action in ('lower', 'restore'))})
+            if len(qualification) >= native_jev.QUALIFICATION_WINDOWS or policy.effective != 'jev':
+                return
         if action == 'restore_all':
             return
 
 
-def run(args, stop, host=None, clock=time.monotonic, cpus=None, emit=partial(print, flush=True)):
+@dataclass(frozen=True)
+class RunOptions:
+    protect: str
+    background: list[str]
+    shadow: bool = True
+    provider: str = 'rule'
+    overload_pct: float = 5
+    recovery_pct: float = 1
+    qualify: bool = False
+    expected: dict[str, str] | None = None
+
+
+def run(args, stop, host=None, clock=time.monotonic, cpus=None, emit=partial(print, flush=True), *,
+        key=None, helper_factory=native_jev.make_helper):
     if not 0 <= args.recovery_pct < args.overload_pct <= 100:
         raise ValueError('--overload-pct must be above --recovery-pct, both between 0 and 100')
     host = host or Host()
@@ -299,39 +408,94 @@ def run(args, stop, host=None, clock=time.monotonic, cpus=None, emit=partial(pri
     if problems:
         print('\n'.join(problems), file=sys.stderr)
         return 2
-    lock, waiting = host.lock(), None
+    provider = getattr(args, 'provider', 'rule')
+    expected = getattr(args, 'expected', None)
+    qualify = getattr(args, 'qualify', False)
+    if qualify and (provider != 'jev' or not args.shadow):
+        raise ValueError('Use --qualify with --provider jev and --shadow.')
+    thresholds = (args.overload_pct / 100, args.recovery_pct / 100)
+    qualification = [] if qualify else None
+    if provider == 'jev':
+        identity = host.jev_fingerprint(thresholds)
+        key = native_jev.read_key() if key is None else native_jev.validate_key(key)
+    lock, waiting, helper, failed, outcome = host.lock(), None, None, [], 0
+    recovery_authorized = False
     try:
+        if provider == 'jev' and not args.shadow and not native_jev.qualified(identity):
+            raise ValueError('Jev Live requires a passing native Shadow qualification. Start Jev Shadow with --qualify.')
         while not stop.is_set():
-            host.restore()  # a killed run's leftovers, before any weight is captured as "original"
+            if args.shadow:
+                if host.recorded():
+                    raise RuntimeError('CPU weight recovery is pending. Run `adaptive-os native restore` before Shadow.')
+            else:
+                recovery_authorized = True
+                if host.restore():
+                    raise RuntimeError('CPU weight recovery failed. Review `adaptive-os native restore` before starting.')
             try:
-                front, backgrounds = host.resolve(args.protect, args.background)
+                front, backgrounds = host.resolve(args.protect, args.background, expected=expected)
             except (ValueError, RuntimeError) as exc:
+                if expected is not None:
+                    raise
                 if str(exc) != waiting:
                     waiting = str(exc)
                     emit(encode({'waiting': waiting}))
                 stop.wait(WINDOW)
                 continue
             waiting = None
-            control(host, front, backgrounds, (args.overload_pct / 100, args.recovery_pct / 100), args.shadow,
-                    stop, clock, cpus or os.cpu_count(), emit)
+            if provider == 'jev':
+                helper = helper_factory(key)
+            control(host, front, backgrounds, thresholds, args.shadow, stop, clock, cpus or os.cpu_count() or 1,
+                    emit, helper=helper, qualification=qualification)
+            if provider == 'jev' or expected is not None:
+                break
+        if qualification is not None:
+            if stop.is_set():
+                emit(encode({'qualification': 'cancelled', 'contexts': len(qualification)}))
+                outcome = 130
+            else:
+                report = native_jev.save_qualification(qualification, identity)
+                emit(encode({'qualification': 'passed' if report['ready'] else 'failed',
+                             'contexts': report['contexts'], 'valid_fraction': report['valid_fraction'],
+                             'contended_windows': report['contended_windows']}))
+                outcome = 0 if report['ready'] else 1
     finally:
-        failed = host.restore()
-        lock.close()
-    if failed:
-        print(f'Could not restore {", ".join(failed)}. Run `adaptive-os native restore` to retry.', file=sys.stderr)
-    return 1 if failed else 0
+        try:
+            if helper is not None:
+                helper.close()
+        finally:
+            try:
+                if recovery_authorized:
+                    failed = host.restore()
+            finally:
+                lock.close()
+            if failed:
+                print(f'Could not restore {", ".join(failed)}. Run `adaptive-os native restore` to retry.', file=sys.stderr)
+                emit(encode({'restoration': 'failed', 'units': failed}))
+            elif recovery_authorized and (expected is not None or provider == 'jev'):
+                emit(encode({'restoration': 'confirmed'}))
+    return 1 if failed else outcome
 
 
-def command(args, stop, host=None):
+def command(args, stop, host=None, *, key=None):
     host = host or Host()
     if args.action == 'run':
-        return run(args, stop, host)
+        return run(args, stop, host, key=key)
+    if args.action == 'ui':
+        from .native_ui import serve
+        return serve(args.port, stop, host)
     problems = host.check()
     if problems:
         print('\n'.join(problems), file=sys.stderr)
         return 2
     if args.action == 'check':
         print('Supported: this login session can re-weight its own units.')
+        if getattr(args, 'provider', 'rule') == 'jev':
+            try:
+                print(encode({'jev': native_jev.connection_check(
+                    native_jev.read_key() if key is None else key, stop)}))
+            except ProviderError as exc:
+                print(f'Jev check failed: {exc.code}', file=sys.stderr)
+                return 1
         return 0
     lock = host.lock()
     try:

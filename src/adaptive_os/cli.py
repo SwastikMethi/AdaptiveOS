@@ -28,13 +28,18 @@ def build_parser() -> argparse.ArgumentParser:
                          help='load JEV_API_KEY from a .env file into the masked Providers field')
     native = commands.add_parser('native', help='re-weight real apps in this Linux login session (no root)')
     actions = native.add_subparsers(dest='action', required=True)
-    actions.add_parser('check', help='report whether this session can be controlled')
+    native_check = actions.add_parser('check', help='report whether this session can be controlled')
+    native_check.add_argument('--provider', choices=('rule', 'jev'), default='rule')
     actions.add_parser('restore', help='put back anything a killed run left lowered')
+    native_ui = actions.add_parser('ui', help='open the native Linux controller on localhost')
+    native_ui.add_argument('--port', type=int, default=8765)
     protect = actions.add_parser('run', help='protect one unit by lowering the CPU weight of others')
     protect.add_argument('--protect', required=True, metavar='UNIT', help='name or glob of the unit to protect')
     protect.add_argument('--background', required=True, action='append', metavar='UNIT[:Low|Normal|High]',
                          help='name or glob of units that may be lowered; repeatable, at most seven units')
     protect.add_argument('--shadow', action='store_true', help='report decisions without changing any weight')
+    protect.add_argument('--provider', choices=('rule', 'jev'), default='rule')
+    protect.add_argument('--qualify', action='store_true', help='audit 100 Jev Shadow windows for native live control')
     protect.add_argument('--overload-pct', type=float, default=5,
                          help='CPU stall percentage of the protected unit that counts as overload')
     protect.add_argument('--recovery-pct', type=float, default=1,
@@ -172,8 +177,14 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         from adaptive_os.native_linux import command as native_command
         try:
+            key = None
+            if getattr(args, 'provider', None) == 'jev':
+                from adaptive_os.native_jev import read_key
+                key = read_key()
             with stopping() as stop:
-                return native_command(args, stop)
+                return native_command(args, stop, key=key)
+        except (KeyboardInterrupt, EOFError):
+            return 130
         except (OSError, ValueError, RuntimeError) as exc:
             print(str(exc), file=sys.stderr)
             return 1

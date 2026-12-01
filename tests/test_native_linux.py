@@ -22,15 +22,17 @@ class Ticks:
     """Stop event and clock in one: each wait() plays the next scripted window, then time moves on."""
     def __init__(self, steps):
         self.steps, self.now = list(steps), 0.
+        self.stopped = not self.steps
 
     def clock(self):
         return self.now
 
     def is_set(self):
-        return not self.steps
+        return self.stopped
 
     def wait(self, timeout):
         if not self.steps:
+            self.stopped = True
             return True
         self.now += self.steps.pop(0)() or timeout  # a step may return its own elapsed seconds
         return False
@@ -213,6 +215,21 @@ class HostTest(NativeCase):
         self.assertIsNone(self.systemd.weight('low.scope'))
         self.assertFalse(self.journal.exists())
 
+    def test_recovery_never_writes_to_replacement_with_same_name_and_weight(self):
+        _, backgrounds = self.host.resolve('front.scope', ['low.scope'])
+        self.assertTrue(self.host.lower(backgrounds[0]))
+        self.systemd.units['low.scope']['identity'] = 'replacement'
+        self.assertEqual(self.host.restore(), ['low.scope'])
+        self.assertEqual(self.systemd.set_properties(), ['CPUWeight=25'])
+        self.assertIn('low.scope', self.host.recorded())
+
+    def test_ui_selection_rejects_a_restarted_unit(self):
+        picked = {row['unit']: row['identity'] for row in self.host.active_units()}
+        self.systemd.units['front.scope']['identity'] = 'replacement'
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            self.host.resolve('front.scope', ['low.scope'], expected={
+                name: picked[name] for name in ('front.scope', 'low.scope')})
+
 
 class ControlTest(NativeCase):
     def control(self, *steps, shadow=False):
@@ -246,7 +263,9 @@ class ControlTest(NativeCase):
         self.assertEqual(self.actions(), ['hold', 'lower'] + ['hold'] * 5 + ['restore'])
         self.assertEqual([call[-2:] for call in self.systemd.calls if call[0] == 'set-property'],
                          [['low.scope', 'CPUWeight=25'], ['low.scope', 'CPUWeight=']])
-        self.assertEqual(seen[0], {'low.scope': {'setting': '', 'lowered': 25}})  # recorded before the write
+        self.assertEqual(seen[0], {'low.scope': {'setting': '', 'lowered': 25,
+            'identity': self.systemd.units['low.scope']['identity'],
+            'cgroup': self.systemd.units['low.scope']['cgroup']}})  # recorded before the write
         self.assertIsNone(self.systemd.weight('low.scope'))
         self.assertFalse(self.journal.exists())
 
@@ -276,14 +295,15 @@ class ControlTest(NativeCase):
         self.assertEqual(self.systemd.set_properties(), ['CPUWeight=25', 'CPUWeight='])
         self.assertFalse(self.journal.exists())
 
-    def test_restarted_unit_restores_everything_and_starts_over(self):
+    def test_restarted_unit_starts_over_without_writing_to_replacement(self):
         def restarted():
             self.systemd.units['low.scope']['identity'] = 'low.scope-2'
             self.stalled()
-        self.control(self.stalled, self.stalled, restarted, self.stalled)
-        self.assertEqual(self.actions(), ['hold', 'lower', 'restore_all', 'hold'])
-        self.assertEqual(self.systemd.set_properties(), ['CPUWeight=25', 'CPUWeight='])
-        self.assertEqual(sum('protecting' in line for line in self.lines), 2)
+        with self.assertRaisesRegex(RuntimeError, 'recovery failed'):
+            self.control(self.stalled, self.stalled, restarted, self.stalled)
+        self.assertEqual(self.actions(), ['hold', 'lower', 'restore_all'])
+        self.assertEqual(self.systemd.set_properties(), ['CPUWeight=25'])
+        self.assertEqual(sum('protecting' in line for line in self.lines), 1)
 
     def test_kernel_readback_mismatch_restores_and_fails(self):
         self.systemd.obey = False

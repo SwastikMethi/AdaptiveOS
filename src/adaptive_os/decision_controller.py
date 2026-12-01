@@ -134,9 +134,11 @@ class DecisionContext:
 
 
 class PolicyController:
-    def __init__(self, helper=None, *, clock=time.monotonic, audit=None, resource='cpu', thresholds=(.02, .005)):
+    def __init__(self, helper=None, *, clock=time.monotonic, audit=None, resource='cpu', thresholds=(.02, .005),
+                 context_payload=DecisionContext.public_payload):
         actions_for(resource)
         self.resource = resource
+        self.context_payload = context_payload
         self.thresholds = thresholds
         self.foreground_task = None
         self.helper, self.clock, self.audit = helper, clock, audit or (lambda **event: None)
@@ -357,7 +359,7 @@ class PolicyController:
         request_id, dispatched = uuid.uuid4().hex, self.clock()
         self.outstanding = (request_id, context, dispatched)
         try:
-            payload = context.public_payload()
+            payload = self.context_payload(context)
             self.trend.append(payload['window'])
             self.event('decision_context', request_id=request_id, binding=asdict(binding), context=payload,
                        feature_version=FEATURE_VERSION, prompt_version=PROMPT_VERSION)

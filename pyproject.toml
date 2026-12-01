@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "adaptive-os"
-version = "0.1.0"
+version = "0.2.0"
 description = "Guarded adaptive resource controller: protects one app's responsiveness by re-weighting background work (Linux cgroup v2, or a Docker sandbox)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,10 +20,10 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Topic :: System :: Systems Administration",
 ]
-dependencies = []
+dependencies = ["certifi>=2026.7.22"]
 
 [project.optional-dependencies]
-desktop = ["PySide6>=6.8,<7", "certifi>=2026.7.22"]
+desktop = ["PySide6>=6.8,<7"]
 
 [project.urls]
 Repository = "https://github.com/SwastikMethi/AdaptiveOS"
@@ -37,3 +37,4 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "adaptive_os.sandbox" = ["Dockerfile", ".dockerignore"]
+"adaptive_os" = ["native_web/*.html", "native_web/*.css", "native_web/*.js"]

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AdaptiveOS · Linux CPU control</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <p class="product">AdaptiveOS</p>
+      <h1>Linux CPU control</h1>
+    </div>
+    <p id="session" class="indicator">Connecting</p>
+  </header>
+  <p id="notice" role="status" aria-live="polite"></p>
+  <div class="layout">
+    <section aria-labelledby="setup">
+      <h2 id="setup">Run setup</h2>
+      <form id="key-form">
+        <label for="key">Jev API key</label>
+        <div class="inline">
+          <input id="key" type="password" maxlength="4096" autocomplete="off" spellcheck="false">
+          <button id="check-key">Test key</button>
+        </div>
+        <p id="key-result" class="hint" role="status"></p>
+      </form>
+      <form id="run-form">
+        <fieldset id="selection">
+          <legend>Workloads</legend>
+          <label for="front">Protected task</label>
+          <select id="front"><option value="">Choose a running unit</option></select>
+          <label>Background tasks</label>
+          <p class="hint" id="unit-hint">Choose a protected task first.</p>
+          <div id="backgrounds"></div>
+          <button id="refresh" type="button" class="quiet">Refresh task list</button>
+          <p class="hint">For a shell command, start a separate unit with <code>systemd-run --user --scope --unit=NAME -- COMMAND</code>.</p>
+        </fieldset>
+        <fieldset id="modes">
+          <legend>Decision mode</legend>
+          <label for="mode">Policy</label>
+          <select id="mode">
+            <option value="shadow">Jev Shadow</option>
+            <option value="qualify">Qualify Jev Live</option>
+            <option value="live" disabled>Jev Live</option>
+            <option value="rule">Built-in Rule</option>
+          </select>
+          <p id="mode-hint" class="hint"></p>
+          <button id="start" class="primary">Start</button>
+        </fieldset>
+      </form>
+      <button id="stop" type="button" disabled>Stop run</button>
+    </section>
+    <section class="activity" aria-labelledby="activity">
+      <h2 id="activity">Decision activity</h2>
+      <p id="activity-state" class="hint">Start a run to see CPU measurements and decisions.</p>
+      <ol id="events" aria-label="Recent decisions"></ol>
+    </section>
+  </div>
+</main>
+</body>
+</html>

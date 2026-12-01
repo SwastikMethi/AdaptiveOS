@@ -1,17 +1,17 @@
 # Adaptive OS Controller
 
 A guarded controller that protects one app's responsiveness by taking CPU priority away from
-background work, then gives it back. A five-second rule decides; code enforces every limit:
-an observation period, a cooldown, one change at a time, and restore-everything on bad telemetry.
+background work, then gives it back. The built-in Rule or Jev proposes decisions every five seconds.
+The controller enforces an observation period, cooldown, and restoration on invalid telemetry.
 
 | Mode | What it controls | Needs | Works from `pip` |
 |---|---|---|---|
-| **Native Linux** (`adaptive-os native`) | real apps in your own login session, no root | Linux, cgroup v2, systemd ≥ 252 | yes |
+| **Native Linux** (`adaptive-os native`) | real apps in your own login session, no root | Linux, cgroup v2, systemd ≥ 252 | Rule and Jev, with a localhost UI |
 | Desktop sandbox (`adaptive-os desktop`) | synthetic workloads in one Docker container | Docker, the `desktop` extra | Manual and Rule modes |
 | Legacy CLI benchmark | synthetic containers (measures only) | Docker | `preflight`, `cleanup`; the rest needs this checkout's workload image |
 | Guest Linux backend | Firefox/Geany in one Ubuntu VM, via a root service | see its guide | checkout only |
 
-Windows is not supported. The Jev/Laya model modes currently need a source checkout.
+Windows is not supported. The desktop sandbox's Jev/Laya modes and the Guest Linux backend use a source checkout.
 
 ## Install
 
@@ -57,6 +57,42 @@ systemd-run --user --scope --unit=build -- make -j16
 Two things to know. The first change switches the affected slice from per-thread to per-app CPU
 sharing until the weight is given back. On systemd older than 252 the CPU controller is not
 delegated to user sessions; `adaptive-os native check` prints the one-file fix for an administrator.
+
+### Jev on native Linux
+
+Launch the browser UI as the same Linux user who owns the workloads.
+
+```sh
+adaptive-os native ui --port 8765
+```
+
+Open the full link printed in the terminal. Use **Test key**, select an active systemd unit to
+protect and up to seven competing units, then start **Jev Shadow**. The activity list shows
+CPU pressure, Jev's returned action and latency, and any guard or fallback. Shadow sends
+anonymous measurements to Jev and leaves CPU weights alone. The key stays in process memory
+for this UI session. Stop the run in the UI or stop the server with Ctrl-C to restore live changes.
+On EC2, forward TCP port 8765 with VS Code **Ports** or `ssh -L 8765:127.0.0.1:8765 HOST`
+and use the printed link in your local browser.
+
+From a terminal, the Jev commands use `JEV_API_KEY` or prompt without echoing the key.
+
+```sh
+adaptive-os native check --provider jev
+adaptive-os native run --provider jev --shadow \
+  --protect foreground.service --background background.service:Low
+```
+
+To qualify **Jev Live**, add `--qualify` to the Shadow command or select **Qualify Jev Live**
+in the UI. Keep the selected units running under contention for the roughly eight-minute
+check. Qualification needs 100 audited windows, at least 95% valid replies within one second,
+at least 10 valid windows where CPU pressure and background load allow a lower proposal, and
+zero unauthorized writes. The receipt is local and tied to the exact native configuration.
+After a pass, choose **Jev Live** or run the Jev command without `--shadow`. If Jev fails,
+the controller uses Rule for that decision. Authentication rejection or two consecutive failures
+keep Rule active until a fresh run. Stop the controller to restore its runtime CPU weight changes.
+If a restarted service still carries a weight from its previous invocation, AdaptiveOS reports
+the unresolved entry and leaves it for the operator to review before another run. Use
+`adaptive-os native restore` to check pending recovery.
 
 ## Guest Linux backend
 

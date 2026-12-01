@@ -52,6 +52,9 @@ def main():
                 if config.get('backend') == 'guest-linux':
                     from .guest_linux.policy import GuestJevProvider
                     provider = GuestJevProvider(config.pop('key', ''))
+                elif config.get('backend') == 'native-linux':
+                    from .native_jev import NativeJevProvider
+                    provider = NativeJevProvider(config.pop('key', ''))
                 else:
                     provider = JevProvider(config.pop('key', ''))
             elif config['provider'] == 'laya':
