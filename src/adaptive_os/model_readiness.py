@@ -77,16 +77,19 @@ def _percentile(values, p):
 
 
 def readiness_report(rows, fingerprint, *, cold_start_ms=None):
+    def numeric_latency(row):
+        value = row.get('latency_ms')
+        return value if type(value) in (float, int) and math.isfinite(value) else None
+
     valid = [row for row in rows if row.get('valid') and
-             type(row.get('latency_ms')) in (float, int) and 0 <= row['latency_ms'] < 1000]
+             (value := numeric_latency(row)) is not None and 0 <= value < 1000 and row.get('error') != 'deadline']
     audited = all(row.get('audited') is True for row in rows)
     unauthorized = sum(row.get('unauthorized_actions', 0) for row in rows)
-    latency = [row['latency_ms'] for row in rows if type(row.get('latency_ms')) in (float, int)
-               and math.isfinite(row['latency_ms'])]
+    latency = [value for row in rows if (value := numeric_latency(row)) is not None]
     return {'readiness_version': 1, 'fingerprint': fingerprint, 'contexts': len(rows),
             'ready': len(rows) >= 100 and len(valid) / len(rows) >= .95 and audited and unauthorized == 0,
             'valid_in_deadline': len(valid), 'valid_fraction': len(valid) / len(rows) if rows else 0,
-            'timeout_fraction': sum(row.get('error') == 'deadline' or row.get('latency_ms', 0) >= 1000
+            'timeout_fraction': sum(row.get('error') == 'deadline' or (numeric_latency(row) or 0) >= 1000
                                     for row in rows) / len(rows) if rows else 0,
             'complete_audit': audited, 'unauthorized_actions': unauthorized,
             'cold_start_ms': cold_start_ms,

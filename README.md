@@ -1,8 +1,8 @@
 # Adaptive OS Controller
 
-A guarded controller that protects one app's responsiveness by taking CPU priority away from
-background work, then gives it back. The built-in Rule or Jev proposes decisions every five seconds.
-The controller enforces an observation period, cooldown, and restoration on invalid telemetry.
+A guarded controller for foreground responsiveness on Linux. The built-in Rule or Jev proposes
+decisions every five seconds. Native Linux supports CPU weights and a Memory preview that adjusts
+cgroup reclaim protection. The controller enforces an observation period, cooldown, and restoration.
 
 | Mode | What it controls | Needs | Works from `pip` |
 |---|---|---|---|
@@ -93,6 +93,33 @@ keep Rule active until a fresh run. Stop the controller to restore its runtime C
 If a restarted service still carries a weight from its previous invocation, AdaptiveOS reports
 the unresolved entry and leaves it for the operator to review before another run. Use
 `adaptive-os native restore` to check pending recovery.
+
+### Native Memory preview
+
+Create a dedicated systemd user slice, then launch both workloads inside it. Use the same
+user for the controller. The slice's `MemoryHigh` sets its reclaim threshold and
+`MemoryLow` supplies the budget that AdaptiveOS distributes among its direct children.
+
+```sh
+systemctl --user start adaptivework.slice
+systemctl --user set-property --runtime adaptivework.slice MemoryHigh=256M MemoryLow=192M MemoryMax=384M
+systemd-run --user --slice=adaptivework.slice --unit=foreground -- YOUR_FOREGROUND_COMMAND
+systemd-run --user --slice=adaptivework.slice --unit=background -- YOUR_BACKGROUND_COMMAND
+
+adaptive-os native check --resource memory --memory-slice adaptivework.slice
+adaptive-os native run --resource memory --memory-slice adaptivework.slice \
+  --protect foreground.service --background background.service:Low --provider jev --shadow --qualify
+```
+
+In the dashboard, select **Memory**, choose the slice and foreground, and select
+**Qualify Jev Live**. Choose **Jev Live** after a pass, or remove `--shadow --qualify` in the CLI.
+**Built-in Rule** runs without a Jev key. Stop the controller to restore the original settings.
+If the controller is killed, keep the workload units running and run
+`adaptive-os native restore --resource memory`.
+
+Linux uses `memory.low` as best-effort protection against reclaim. The dashboard displays
+observed usage separately from protection. Select all direct workload units in the slice.
+See the [Memory settings and verification procedure](docs/resource-modes.md#native-linux-memory-preview).
 
 ## Guest Linux backend
 

@@ -8,7 +8,7 @@ import os
 import secrets
 import threading
 
-from . import native_jev, native_linux
+from . import native_jev, native_linux, native_memory
 from .model_providers import ProviderError
 
 ASSETS = {'/': ('index.html', 'text/html; charset=utf-8'),
@@ -59,14 +59,22 @@ class State:
         rows = self.host.active_units() if not self.problems else []
         return {'units': [{key: row[key] for key in ('unit', 'identity', 'cgroup')} for row in rows]}
 
+    def memory_slices(self):
+        slices, problems = native_memory.MemoryHost(self.host).discover()
+        return {'slices': slices, 'problems': problems}
+
     def check_key(self, data):
+        resource = data.get('resource', 'cpu')
+        if resource not in ('cpu', 'memory'):
+            raise ValueError('Choose CPU or Memory.')
         with self.lock:
             if self.worker is not None or self.checking or self.shutting_down:
                 raise Conflict('Stop the active run and wait for any key check to finish.')
             key = native_jev.validate_key(data.get('key') or self.key)
             self.checking = True
         try:
-            result = native_jev.connection_check(key)
+            result = (native_jev.connection_check(key, sample=native_memory.connection_sample())
+                      if resource == 'memory' else native_jev.connection_check(key))
             with self.lock:
                 if not self.shutting_down:
                     self.key = key
@@ -77,6 +85,9 @@ class State:
 
     def start(self, data):
         provider, shadow, qualify = data.get('provider'), data.get('shadow'), data.get('qualify')
+        resource, slice_name = data.get('resource', 'cpu'), data.get('memory_slice')
+        if resource not in ('cpu', 'memory'):
+            raise ValueError('Choose CPU or Memory.')
         if provider not in ('rule', 'jev') or type(shadow) is not bool or type(qualify) is not bool:
             raise ValueError('Choose a policy and mode.')
         if qualify and (provider != 'jev' or not shadow):
@@ -94,20 +105,29 @@ class State:
                 raise ValueError('Choose distinct units and set their importance.')
             names.append(f'{unit}:{importance}')
             expected[unit] = identity
-        options = native_linux.RunOptions(foreground, names, shadow, provider, qualify=qualify, expected=expected)
+        options = native_linux.RunOptions(foreground, names, shadow, provider, qualify=qualify, expected=expected,
+                                          resource=resource, memory_slice=slice_name)
         with self.lock:
             if self.worker is not None or self.checking or self.shutting_down:
                 raise Conflict('A run or key check is already active.')
-            if self.problems:
+            if resource == 'cpu' and self.problems:
                 raise Conflict('Resolve the Linux session requirements first.')
             if provider == 'jev' and not self.key:
                 raise Conflict('Test a Jev API key first.')
-            if provider == 'jev' and not shadow and not native_jev.qualified(self.identity):
-                raise Conflict('Run Jev Shadow qualification before starting Live.')
             try:
-                self.host.resolve(foreground, names, expected=expected)
+                if resource == 'memory':
+                    memory = native_memory.MemoryHost(self.host)
+                    profile = memory.profile(slice_name)
+                    memory.selection(profile, foreground, names, expected)
+                    qualified = provider == 'jev' and not shadow and native_jev.qualified(
+                        memory.fingerprint(profile), 'memory')
+                else:
+                    self.host.resolve(foreground, names, expected=expected)
+                    qualified = provider == 'jev' and not shadow and native_jev.qualified(self.identity)
             except (OSError, ValueError, RuntimeError) as exc:
                 raise Conflict(str(exc)) from exc
+            if provider == 'jev' and not shadow and not qualified:
+                raise Conflict('Run Jev Shadow qualification for the selected resource before starting Live.')
             self.events.clear()
             self.stop = threading.Event()
             self.worker = threading.Thread(target=self.run, args=(options, self.stop, self.key))
@@ -196,6 +216,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, self.server.state.status())
             elif self.path == '/api/units':
                 self.respond(200, self.server.state.units())
+            elif self.path == '/api/memory-slices':
+                self.respond(200, self.server.state.memory_slices())
             else:
                 self.respond(404, {'error': 'Not found.'})
         except (OSError, RuntimeError):

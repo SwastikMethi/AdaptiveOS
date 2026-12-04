@@ -56,6 +56,20 @@ class NativeUITest(NativeCase):
         self.assertEqual(result[0], 409)
         self.assertFalse(json.loads(self.request('/api/status')[1])['running'])
 
+    def test_memory_inventory_and_live_gate_are_separate_from_cpu(self):
+        with patch('adaptive_os.native_memory.MemoryHost.discover', return_value=([{'name': 'work.slice'}], [])):
+            self.assertEqual(json.loads(self.request('/api/memory-slices')[1])['slices'], [{'name': 'work.slice'}])
+        state = self.server.state
+        state.key = 'example'
+        data = {'provider': 'jev', 'shadow': False, 'qualify': False, 'resource': 'memory', 'memory_slice': 'work.slice',
+                'foreground': {'unit': 'front.scope', 'identity': 'front.scope-1'},
+                'backgrounds': [{'unit': 'low.scope', 'identity': 'low.scope-1', 'importance': 'Low'}]}
+        with patch('adaptive_os.native_ui.native_memory.MemoryHost') as memory, \
+                patch('adaptive_os.native_jev.qualified', side_effect=lambda *args: len(args) == 1) as gate:
+            memory.return_value.fingerprint.return_value = 'memory-profile'
+            self.assertEqual(self.request('/api/start', data)[0], 409)
+            gate.assert_called_with('memory-profile', 'memory')
+
     def test_stop_waits_for_session_restoration_before_reporting_idle(self):
         restored = threading.Event()
 

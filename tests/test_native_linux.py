@@ -131,6 +131,20 @@ class NativeCase(unittest.TestCase):
         self.journal = root / 'run' / 'native.json'
 
 
+class ResourceCommandTest(NativeCase):
+    def test_cli_defaults_to_cpu_and_dispatches_memory(self):
+        from unittest.mock import patch
+        from adaptive_os.cli import build_parser
+        parser = build_parser()
+        self.assertEqual(parser.parse_args(['native', 'check']).resource, 'cpu')
+        args = parser.parse_args(['native', 'check', '--resource', 'memory', '--memory-slice', 'work.slice'])
+        self.assertEqual(args.memory_slice, 'work.slice')
+        with patch('adaptive_os.native_memory.command', return_value=0) as command:
+            stop = threading.Event()
+            self.assertEqual(native_linux.command(args, stop, self.host), 0)
+            command.assert_called_once_with(args, stop, self.host, None)
+
+
 class HostTest(NativeCase):
     def test_supported_session_has_no_unmet_prerequisites(self):
         self.assertEqual(self.host.check(), [])

@@ -397,13 +397,18 @@ class RunOptions:
     recovery_pct: float = 1
     qualify: bool = False
     expected: dict[str, str] | None = None
+    resource: str = 'cpu'
+    memory_slice: str | None = None
 
 
 def run(args, stop, host=None, clock=time.monotonic, cpus=None, emit=partial(print, flush=True), *,
         key=None, helper_factory=native_jev.make_helper):
+    host = host or Host()
+    if getattr(args, 'resource', 'cpu') == 'memory':
+        from . import native_memory
+        return native_memory.run(args, stop, host, clock, emit, key, helper_factory)
     if not 0 <= args.recovery_pct < args.overload_pct <= 100:
         raise ValueError('--overload-pct must be above --recovery-pct, both between 0 and 100')
-    host = host or Host()
     problems = host.check()
     if problems:
         print('\n'.join(problems), file=sys.stderr)
@@ -483,6 +488,9 @@ def command(args, stop, host=None, *, key=None):
     if args.action == 'ui':
         from .native_ui import serve
         return serve(args.port, stop, host)
+    if getattr(args, 'resource', 'cpu') == 'memory':
+        from . import native_memory
+        return native_memory.command(args, stop, host, key)
     problems = host.check()
     if problems:
         print('\n'.join(problems), file=sys.stderr)

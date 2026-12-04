@@ -103,6 +103,30 @@ class NativeJevTest(fixtures.NativeCase):
         self.assertEqual(set(questions['action']['criteria']), {'hold', 'lower'})
         self.assertIn('CPU stall', questions['action']['instructions'])
 
+    def test_memory_context_and_resource_receipt(self):
+        from adaptive_os.native_memory import connection_sample as memory_sample
+        payload = memory_sample()
+        self.assertEqual(payload['resource'], 'memory')
+        self.assertEqual(set(NativeJevProvider('example').questions(payload)['action']['criteria']), {'hold', 'favor'})
+        self.assertEqual([task['label'] for task in payload['backgrounds']], ['b1'])
+        self.assertIn('protection_bytes', payload['foreground'])
+        def transport(request, key):
+            self.assertEqual(set(request['questions']['action']['criteria']), {'hold', 'favor'})
+            self.assertEqual(request['state'], payload)
+            return {'model': JEV_MODEL, 'usage': {'input_tokens': 120}, 'answers': {'action': {
+                'type': 'choice', 'choice': 'favor', 'confidence': .85, 'probabilities': {'hold': .15, 'favor': .85}}}}
+
+        proposal = NativeJevProvider('example', transport=transport).predict(payload)
+        self.assertEqual(proposal['action'], 'favor')
+        self.assertEqual(proposal['probabilities'], {'hold': .15, 'favor': .85, 'restore': 0})
+        row = {'valid': True, 'audited': True, 'latency_ms': 158, 'telemetry_valid': True,
+               'intervention_available': True, 'writes': 0}
+        with TemporaryDirectory() as directory, patch.dict('os.environ', {'XDG_STATE_HOME': directory}):
+            self.assertTrue(save_qualification([row] * 100, 'configuration', 'memory')['ready'])
+            self.assertTrue(qualified('configuration', 'memory'))
+            self.assertFalse(qualified('configuration'))
+            self.assertFalse(save_qualification([row] * 99 + [dict(row, writes=1)], 'configuration', 'memory')['ready'])
+
     def test_qualifying_receipt_needs_real_contention_and_matching_configuration(self):
         row = {'valid': True, 'audited': True, 'unauthorized_actions': 0, 'latency_ms': 158,
                'lower_available': False}
