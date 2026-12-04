@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AdaptiveOS · Linux CPU control</title>
+  <title>AdaptiveOS · Linux resource control</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
@@ -12,7 +12,7 @@
   <header>
     <div>
       <p class="product">AdaptiveOS</p>
-      <h1>Linux CPU control</h1>
+      <h1>Linux resource control</h1>
     </div>
     <p id="session" class="indicator">Connecting</p>
   </header>
@@ -31,13 +31,21 @@
       <form id="run-form">
         <fieldset id="selection">
           <legend>Workloads</legend>
+          <label for="resource">Resource</label>
+          <select id="resource">
+            <option value="cpu">CPU</option>
+            <option value="memory">Memory</option>
+          </select>
+          <label for="memory-slice" id="slice-label" hidden>Workload slice</label>
+          <select id="memory-slice" hidden><option value="">Choose an eligible slice</option></select>
+          <p id="memory-diagnostics" class="hint" hidden></p>
           <label for="front">Protected task</label>
           <select id="front"><option value="">Choose a running unit</option></select>
           <label>Background tasks</label>
           <p class="hint" id="unit-hint">Choose a protected task first.</p>
           <div id="backgrounds"></div>
           <button id="refresh" type="button" class="quiet">Refresh task list</button>
-          <p class="hint">For a shell command, start a separate unit with <code>systemd-run --user --scope --unit=NAME -- COMMAND</code>.</p>
+          <p id="wrap-hint" class="hint">For a shell command, start a separate unit with <code>systemd-run --user --scope --unit=NAME -- COMMAND</code>.</p>
         </fieldset>
         <fieldset id="modes">
           <legend>Decision mode</legend>
@@ -56,7 +64,7 @@
     </section>
     <section class="activity" aria-labelledby="activity">
       <h2 id="activity">Decision activity</h2>
-      <p id="activity-state" class="hint">Start a run to see CPU measurements and decisions.</p>
+      <p id="activity-state" class="hint">Start a run to see measurements and decisions.</p>
       <ol id="events" aria-label="Recent decisions"></ol>
     </section>
   </div>

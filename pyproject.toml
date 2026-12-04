@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "adaptive-os"
-version = "0.2.0"
+version = "0.3.0rc1"
 description = "Guarded adaptive resource controller: protects one app's responsiveness by re-weighting background work (Linux cgroup v2, or a Docker sandbox)"
 readme = "README.md"
 requires-python = ">=3.11"

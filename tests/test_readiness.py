@@ -2,6 +2,17 @@ import unittest
 
 
 class ReadinessTest(unittest.TestCase):
+    def test_missing_latency_on_timeout_counts_once(self):
+        from adaptive_os.model_readiness import readiness_report
+        valid = {'valid': True, 'latency_ms': 100, 'audited': True}
+        timeout = {'valid': False, 'latency_ms': None, 'error': 'deadline', 'audited': True}
+        report = readiness_report([valid] * 99 + [timeout], 'memory')
+        self.assertTrue(report['ready'])
+        self.assertEqual(report['valid_in_deadline'], 99)
+        self.assertEqual(report['timeout_fraction'], .01)
+        unavailable = {**timeout, 'error': 'unavailable'}
+        self.assertEqual(readiness_report([unavailable], 'memory')['timeout_fraction'], 0)
+
     def test_frozen_contexts_cover_seven_tasks_and_are_reproducible(self):
         from adaptive_os.model_readiness import frozen_contexts
         first = frozen_contexts()

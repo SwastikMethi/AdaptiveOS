@@ -17,6 +17,7 @@ from .model_readiness import readiness_matches, readiness_report
 from .model_runtime import HelperProcess
 
 FEATURE = 'native-cpu-pressure-v1'
+MEMORY_FEATURE = 'native-memory-reclaim-v1'
 QUALIFICATION_WINDOWS = 100
 QUALIFICATION_CONTENDED_WINDOWS = 10
 INSTRUCTIONS = (
@@ -29,6 +30,18 @@ CRITERIA = {
     'hold': 'Keep the current CPU weights.',
     'lower': 'Lower the CPU weight of one eligible background workload under contention.',
     'restore': 'Restore the original CPU weight of one changed background workload after recovery.',
+}
+MEMORY_INSTRUCTIONS = (
+    'Choose only from available_actions. Local memory reclaim is measured at the workload slice. '
+    'Foreground pressure and file refaults indicate that reclaim is impairing the foreground. '
+    'Prefer favor when pressure or refaults persist under reclaim and a transfer is offered. '
+    'Prefer restore after recovery if offered. Otherwise hold. '
+    'The controller enforces the protection budget and background floors. Protection is best effort.'
+)
+MEMORY_CRITERIA = {
+    'hold': 'Keep the current memory protection.',
+    'favor': 'Transfer one eligible step of reclaim protection to the foreground.',
+    'restore': 'Return the workloads to the starting protection split after recovery.',
 }
 
 
@@ -51,14 +64,19 @@ def read_key():
 class NativeJevProvider(JevProvider):
     def questions(self, context):
         available = context.get('available_actions', [])
-        if (context.get('feature_version') != FEATURE or 'hold' not in available
-                or any(action not in CRITERIA for action in available)):
+        if context.get('resource', 'cpu') == 'memory':
+            feature, instructions, criteria = MEMORY_FEATURE, MEMORY_INSTRUCTIONS, MEMORY_CRITERIA
+        elif context.get('resource', 'cpu') == 'cpu':
+            feature, instructions, criteria = FEATURE, INSTRUCTIONS, CRITERIA
+        else:
+            raise ProviderError('invalid_proposal')
+        if (context.get('feature_version') != feature or 'hold' not in available
+                or any(action not in criteria for action in available)):
             raise ProviderError('invalid_proposal')
         # Keep a choice question multi-option even when the native guard only allows hold.
-        return {'action': {'type': 'choice', 'instructions': INSTRUCTIONS,
-                           'criteria': {action: CRITERIA[action] for action in available} if len(available) > 1
-                           else {**CRITERIA, 'lower': 'Unavailable in this window.',
-                                 'restore': 'Unavailable in this window.'}}}
+        return {'action': {'type': 'choice', 'instructions': instructions,
+                           'criteria': {action: criteria[action] if action in available else 'Unavailable in this window.'
+                                        for action in (available if len(available) > 1 else criteria)}}}
 
     def predict(self, context):
         proposal = super().predict(context)
@@ -102,7 +120,8 @@ def make_helper(key):
                          {'provider': 'jev', 'backend': 'native-linux', 'key': validate_key(key)})
 
 
-def connection_check(key, stop=None, helper_factory=make_helper):
+def connection_check(key, stop=None, helper_factory=make_helper, *, sample=None):
+    sample = connection_sample() if sample is None else sample
     helper = helper_factory(key)
     try:
         startup = time.monotonic() + 5
@@ -114,7 +133,7 @@ def connection_check(key, stop=None, helper_factory=make_helper):
                 raise ProviderError('startup_failed')
             time.sleep(.02)
         request_id, started = uuid.uuid4().hex, time.monotonic()
-        helper.submit(request_id, connection_sample())
+        helper.submit(request_id, sample)
         while time.monotonic() - started < DEADLINE_SECONDS and not (stop and stop.is_set()):
             response = helper.poll()
             if response is None:
@@ -123,9 +142,9 @@ def connection_check(key, stop=None, helper_factory=make_helper):
             if 'error' in response:
                 raise ProviderError(response['error'])
             try:
-                proposal = ModelProposal.parse(response['proposal'])
+                proposal = ModelProposal.parse(response['proposal'], resource=sample['resource'])
                 if (response['request_id'] != request_id or proposal.model != JEV_MODEL
-                        or proposal.action not in connection_sample()['available_actions']):
+                        or proposal.action not in sample['available_actions']):
                     raise ValueError('unexpected response')
             except (KeyError, ValueError) as exc:
                 raise ProviderError('invalid_proposal') from exc
@@ -149,28 +168,39 @@ def fingerprint(thresholds, systemd_version):
     return digest.hexdigest()
 
 
-def readiness_path():
+def readiness_path(resource='cpu'):
     state = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
-    return state / 'adaptive-os' / 'native-jev-readiness.json'
+    suffix = '-memory' if resource == 'memory' else ''
+    return state / 'adaptive-os' / f'native-jev{suffix}-readiness.json'
 
 
-def qualified(identity):
+def qualified(identity, resource='cpu'):
     try:
-        report = json.loads(readiness_path().read_text())
-        return readiness_matches(report, identity) and contention_count(report['rows']) >= QUALIFICATION_CONTENDED_WINDOWS
+        path = readiness_path() if resource == 'cpu' else readiness_path(resource)
+        report = json.loads(path.read_text())
+        rows = report['rows']
+        return (readiness_matches(report, identity) and qualified_windows(rows, resource)
+                and contention_count(rows, resource) >= QUALIFICATION_CONTENDED_WINDOWS)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
 
-def contention_count(rows):
+def contention_count(rows, resource='cpu'):
+    if resource == 'memory':
+        return sum(row.get('telemetry_valid') is True and row.get('intervention_available') is True for row in rows)
     return sum(row.get('valid') is True and row.get('lower_available') is True for row in rows)
 
 
-def save_qualification(rows, identity):
+def qualified_windows(rows, resource):
+    return resource == 'cpu' or (len(rows) == QUALIFICATION_WINDOWS and all(row.get('writes') == 0 for row in rows))
+
+
+def save_qualification(rows, identity, resource='cpu'):
     report = readiness_report(rows, identity)
-    report['contended_windows'] = contention_count(rows)
-    report['ready'] = report['ready'] and report['contended_windows'] >= QUALIFICATION_CONTENDED_WINDOWS
-    path = readiness_path()
+    report['contended_windows'] = contention_count(rows, resource)
+    report['ready'] = (report['ready'] and qualified_windows(rows, resource)
+                       and report['contended_windows'] >= QUALIFICATION_CONTENDED_WINDOWS)
+    path = readiness_path() if resource == 'cpu' else readiness_path(resource)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as file:
         temporary = Path(file.name)

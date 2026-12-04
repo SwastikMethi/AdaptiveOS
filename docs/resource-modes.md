@@ -1,5 +1,66 @@
 # CPU, Memory and Network modes
 
+## Native Linux Memory preview
+
+The installed CLI and localhost dashboard support a dedicated systemd user slice on Linux
+with cgroup v2, the memory controller delegated to the user session, and kernel PSI.
+Choose one foreground and one to seven background services or scopes. All running direct
+children of the slice participate. CPU and Memory use the same native session lock.
+
+- Set a finite slice `MemoryHigh` and a smaller positive `MemoryLow`. The kernel evaluates
+  child protection relative to the reclaim target. Reclaim triggered by the slice's own
+  `MemoryHigh` allows its children to compete under this protection budget.
+  [Linux cgroup v2 reclaim protection](https://docs.kernel.org/admin-guide/cgroup-v2.html#reclaim-protection)
+- The controller starts Live at the most even split allowed by the budget, child limits, and
+  original protection. Backgrounds keep at least 32 MiB. Favor moves 64 MiB to the foreground
+  using spare budget and then one eligible donor, with Low importance first. Both systemd
+  and the child's `memory.low` must confirm every change.
+- Five-second windows track memory usage, pressure, file refaults, and the slice's local
+  reclaim events. Favor needs two consecutive windows with local reclaim and either at least
+  1% foreground PSI or new foreground file refaults. Restore needs six quiet windows.
+  Changes are at least 30 seconds apart.
+- Jev receives anonymous task measurements and the allowed actions. Replies have a one-second
+  deadline. A failed reply falls back to Rule. Authentication rejection or two consecutive
+  failures keep Rule active for the rest of the run.
+- Memory Shadow writes zero settings. To qualify Live for the slice's budget and reclaim
+  threshold, audit 100 windows with at least 95 timely valid replies and 10 windows where an
+  intervention was eligible. The Memory receipt is separate from CPU.
+- The journal records the expected settings before writes. On Stop, SIGTERM, an OOM event,
+  two invalid telemetry windows, or unverified writes, the controller restores its changes.
+  After a forced exit use `adaptive-os native restore --resource memory` while the original
+  units are still running. A changed invocation or externally changed setting may require
+  manual review of the retained journal.
+
+### Preview verification on Linux and EC2
+
+Install the exact TestPyPI wheel into a fresh virtual environment outside the checkout.
+Resolve dependencies separately against production PyPI and compare the downloaded wheel
+with the release hash. [Python Packaging User Guide](https://packaging.python.org/en/latest/guides/using-testpypi/)
+
+```sh
+python3 -m venv ~/adaptive-os-memory-preview/venv
+. ~/adaptive-os-memory-preview/venv/bin/activate
+python -m pip install --index-url https://pypi.org/simple 'certifi>=2026.7.22'
+python -m pip download --index-url https://test.pypi.org/simple --no-deps --only-binary=:all: adaptive-os==0.3.0rc1
+sha256sum adaptive_os-0.3.0rc1-py3-none-any.whl
+python -m pip install --no-deps ./adaptive_os-0.3.0rc1-py3-none-any.whl
+adaptive-os native check
+adaptive-os native ui --port 8765
+```
+
+Use the preview venv's Python to run `verify_native_memory_ec2.py --artifacts OUTPUT`.
+It prompts for the Jev key without echoing it. On a remote host, `--key-port 8766` opens
+a verification key form over an SSH tunnel. Once it confirms the key, you can close the tab.
+The fixture uses a disposable 192 MiB protection
+pool and triggers local reclaim at 256 MiB, with a 384 MiB slice ceiling. It records
+qualification, real Jev actions, kernel read-back, graceful and forced-exit recovery,
+and three interleaved 60-second measurements per mode.
+
+See the [recorded EC2 memory benchmark](native-memory-ec2-benchmark.md) for the
+Static, Rule, and Jev Live results.
+
+## Desktop playground
+
 The desktop playground now controls one resource at a time. Select **CPU**,
 **Memory**, or **Network** before starting a sandbox. The selector stays locked
 through the run. Memory and Network default to one explicitly marked foreground

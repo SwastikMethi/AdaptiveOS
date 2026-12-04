@@ -30,14 +30,18 @@ def build_parser() -> argparse.ArgumentParser:
     actions = native.add_subparsers(dest='action', required=True)
     native_check = actions.add_parser('check', help='report whether this session can be controlled')
     native_check.add_argument('--provider', choices=('rule', 'jev'), default='rule')
-    actions.add_parser('restore', help='put back anything a killed run left lowered')
+    native_restore = actions.add_parser('restore', help='restore settings left by an interrupted run')
     native_ui = actions.add_parser('ui', help='open the native Linux controller on localhost')
     native_ui.add_argument('--port', type=int, default=8765)
-    protect = actions.add_parser('run', help='protect one unit by lowering the CPU weight of others')
+    protect = actions.add_parser('run', help='protect a foreground workload with CPU or memory controls')
+    for native_action in (native_check, native_restore, protect):
+        native_action.add_argument('--resource', choices=('cpu', 'memory'), default='cpu')
+    for native_action in (native_check, protect):
+        native_action.add_argument('--memory-slice', metavar='NAME', help='dedicated systemd user slice for Memory')
     protect.add_argument('--protect', required=True, metavar='UNIT', help='name or glob of the unit to protect')
     protect.add_argument('--background', required=True, action='append', metavar='UNIT[:Low|Normal|High]',
                          help='name or glob of units that may be lowered; repeatable, at most seven units')
-    protect.add_argument('--shadow', action='store_true', help='report decisions without changing any weight')
+    protect.add_argument('--shadow', action='store_true', help='report decisions without changing kernel settings')
     protect.add_argument('--provider', choices=('rule', 'jev'), default='rule')
     protect.add_argument('--qualify', action='store_true', help='audit 100 Jev Shadow windows for native live control')
     protect.add_argument('--overload-pct', type=float, default=5,
